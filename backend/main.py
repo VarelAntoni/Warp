@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile
+from fastapi import APIRouter, FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from google import genai
@@ -23,6 +23,13 @@ logger = logging.getLogger("warp.backend")
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = Path(os.getenv("YOLO_MODEL_PATH", str(BASE_DIR / "lapor_cepat_model.pt")))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+
+raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,https://warp1.up.railway.app",
+)
+ALLOWED_ORIGINS = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+ALLOWED_ORIGIN_REGEX = os.getenv("ALLOWED_ORIGIN_REGEX", r"https://.*\.vercel\.app")
 
 yolo_model: YOLO | None = None
 genai_client: genai.Client | None = None
@@ -40,56 +47,41 @@ class DamageAnalysis(BaseModel):
     )
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+def init_services() -> None:
     global yolo_model, genai_client
 
-    if MODEL_PATH.exists():
-        try:
-            yolo_model = YOLO(str(MODEL_PATH))
-            logger.info("Loaded YOLO model from %s", MODEL_PATH)
-        except Exception as exc:
-            logger.exception("Failed to load YOLO model: %s", exc)
-    else:
-        logger.error("YOLO model file not found at %s", MODEL_PATH)
+    if yolo_model is None:
+        if MODEL_PATH.exists():
+            try:
+                yolo_model = YOLO(str(MODEL_PATH))
+                logger.info("Loaded YOLO model from %s", MODEL_PATH)
+            except Exception as exc:
+                logger.exception("Failed to load YOLO model: %s", exc)
+        else:
+            logger.error("YOLO model file not found at %s", MODEL_PATH)
 
-    if os.getenv("GEMINI_API_KEY"):
-        try:
-            genai_client = genai.Client()
-            logger.info("Initialized Gemini client (model=%s)", GEMINI_MODEL)
-        except Exception as exc:
-            logger.exception("Failed to initialize Gemini client: %s", exc)
-    else:
-        logger.warning("GEMINI_API_KEY is not set; /api/analyze will fail until configured.")
+    if genai_client is None:
+        if os.getenv("GEMINI_API_KEY"):
+            try:
+                genai_client = genai.Client()
+                logger.info("Initialized Gemini client (model=%s)", GEMINI_MODEL)
+            except Exception as exc:
+                logger.exception("Failed to initialize Gemini client: %s", exc)
+        else:
+            logger.warning("GEMINI_API_KEY is not set; /api/analyze will fail until configured.")
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_services()
     yield
 
 
-app = FastAPI(
-    title="Warp AI Backend",
-    description="Unified FastAPI backend for YOLO damage detection and Gemini description generation.",
-    version="2.0.0",
-    lifespan=lifespan,
-)
-
-raw_origins = os.getenv(
-    "ALLOWED_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173,https://warp1.up.railway.app",
-)
-allowed_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_origin_regex=os.getenv("ALLOWED_ORIGIN_REGEX", r"https://.*\.vercel\.app"),
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
+router = APIRouter()
 
 
-@app.get("/")
-@app.get("/health")
+@router.get("/")
+@router.get("/health")
 def health_check():
     return {
         "status": "ok",
@@ -101,10 +93,13 @@ def health_check():
 
 def _detect_objects(image_bytes: bytes) -> list[str]:
     if yolo_model is None:
+        init_services()
+    if yolo_model is None:
         raise RuntimeError("Model YOLO belum siap.")
 
     img = Image.open(io.BytesIO(image_bytes))
-    results = yolo_model(img)
+    # Run explicitly on CPU so ZeroGPU startup/outside-@spaces.GPU never triggers CUDA errors.
+    results = yolo_model(img, device="cpu")
     detected_objects: list[str] = []
     for result in results:
         for box in result.boxes:
@@ -117,6 +112,8 @@ def _detect_objects(image_bytes: bytes) -> list[str]:
 def _analyze_with_gemini(
     image_bytes: bytes, mime_type: str, detected_labels: list[str]
 ) -> DamageAnalysis:
+    if genai_client is None:
+        init_services()
     if genai_client is None:
         raise RuntimeError("Klien Gemini belum terinisialisasi (GEMINI_API_KEY belum diset).")
 
@@ -163,7 +160,7 @@ def _analyze_with_gemini(
     return DamageAnalysis.model_validate_json(interaction.output_text)
 
 
-@app.post("/api/analyze")
+@router.post("/api/analyze")
 async def analyze_image(image: UploadFile = File(...)):
     if not image:
         return JSONResponse(status_code=400, content={"error": "File gambar dibutuhkan."})
@@ -192,3 +189,22 @@ async def analyze_image(image: UploadFile = File(...)):
             status_code=500,
             content={"error": f"Gagal menganalisis gambar: {exc}"},
         )
+
+
+app = FastAPI(
+    title="Warp AI Backend",
+    description="Unified FastAPI backend for YOLO damage detection and Gemini description generation.",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+app.include_router(router)

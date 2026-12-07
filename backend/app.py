@@ -1,29 +1,48 @@
 import os
 
+# Disable Gradio SSR so custom FastAPI routes ('/', '/health', '/api/analyze') work cleanly.
+os.environ.setdefault("GRADIO_SSR_MODE", "false")
+
+try:
+    import spaces
+except ImportError:
+    class _SpacesStub:
+        @staticmethod
+        def GPU(fn=None, **_kwargs):
+            return fn if fn is not None else (lambda f: f)
+
+    spaces = _SpacesStub()
+
 import gradio as gr
-import uvicorn
+from fastapi.middleware.cors import CORSMiddleware
 
-from main import app
-
-
-def _space_status() -> str:
-    return (
-        "Warp FastAPI Backend aktif.\n"
-        "- Health check: GET /health\n"
-        "- Damage analysis API: POST /api/analyze"
-    )
-
-
-demo = gr.Interface(
-    fn=lambda _: _space_status(),
-    inputs=gr.Textbox(label="Status Check", value="Check API", interactive=False),
-    outputs=gr.Textbox(label="Warp Backend Status"),
-    title="Warp AI Backend (FastAPI + YOLO + Gemini)",
-    description="Backend API aktif. Endpoint utama untuk frontend Vercel: POST /api/analyze dan GET /health.",
+from main import (
+    ALLOWED_ORIGIN_REGEX,
+    ALLOWED_ORIGINS,
+    init_services,
+    router,
 )
 
-app = gr.mount_gradio_app(app, demo, path="/gradio")
+app = gr.Server(title="Warp AI Backend")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+app.include_router(router)
+
+
+@app.api(name="ping_gpu")
+@spaces.GPU
+def ping_gpu(text: str = "ok") -> str:
+    return f"Warp ZeroGPU ready: {text}"
+
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "7860"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    init_services()
+    app.launch()
