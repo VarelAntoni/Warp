@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import useProfile from '../hooks/useProfile';
 import { supabase } from '../supabase';
@@ -16,6 +16,8 @@ const Navbar = () => {
     const { currentUser } = useAuth();
     const { profile, loading: profileLoading } = useProfile(currentUser?.id);
     const navigate = useNavigate();
+    const location = useLocation();
+    const isHomePage = location.pathname === '/';
     const [scrolled, setScrolled] = useState(false);
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
     const [reportDropdownOpen, setReportDropdownOpen] = useState(false);
@@ -51,7 +53,7 @@ const Navbar = () => {
     };
 
     return (
-    <nav className={`fixed w-full top-0 z-50 transition-all duration-300 ${scrolled || mobileMenuOpen ? 'bg-[#001722] shadow-lg' : 'bg-gradient-to-b from-black/70 to-transparent'}`}>
+    <nav className={`fixed w-full top-0 z-50 transition-all duration-300 ${!isHomePage || scrolled || mobileMenuOpen ? 'bg-[#001722] shadow-lg' : 'bg-gradient-to-b from-black/70 to-transparent'}`}>
             {/* CHANGE: Reduced horizontal padding on mobile (px-4) */}
             <div className="container mx-auto px-4 md:px-6 py-3">
                 <div className="flex justify-between items-center">
