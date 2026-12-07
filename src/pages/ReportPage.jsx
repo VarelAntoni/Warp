@@ -42,7 +42,9 @@ const ReportPage = () => {
   const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
 
   const [location, setLocation] = useState(null);
+  const [locationName, setLocationName] = useState('');
   const [eventDate, setEventDate] = useState(new Date().toISOString().split('T')[0]);
+  const [eventTime, setEventTime] = useState(() => new Date().toTimeString().slice(0, 5));
 
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -131,23 +133,8 @@ const ReportPage = () => {
       img.src = objectUrl;
     });
 
-  const handleImageChange = async (e) => {
-    const file = e.target.files?.[0];
+  const analyzePhoto = async (file) => {
     if (!file) return;
-
-    // (opsional) validasi ukuran file
-    const FIVE_MB = 5 * 1024 * 1024;
-    if (file.size > FIVE_MB) {
-      setError('Ukuran file maksimal 5MB.');
-      return;
-    }
-
-    setImage(file);
-    const previewUrl = URL.createObjectURL(file);
-    setImagePreview(previewUrl);
-
-    const dims = await loadImageDimension(previewUrl);
-    setImageSize(dims);
 
     setIsAnalyzing(true);
     setDetections([]);
@@ -158,6 +145,16 @@ const ReportPage = () => {
 
     const formData = new FormData();
     formData.append('image', file);
+    if (location?.lat != null && location?.lng != null) {
+      formData.append('latitude', String(location.lat));
+      formData.append('longitude', String(location.lng));
+    }
+    if (eventDate) {
+      formData.append('event_date', eventDate);
+    }
+    if (eventTime) {
+      formData.append('event_time', eventTime);
+    }
 
     try {
       const response = await fetch(`${import.meta.env.VITE_API_URL}/api/analyze`, {
@@ -178,6 +175,9 @@ const ReportPage = () => {
 
       // YOLO detections (array bebas: string atau object)
       setDetections(Array.isArray(data.detections) ? data.detections : []);
+      if (data.location_name) {
+        setLocationName(data.location_name);
+      }
 
       // Gemini result
       const aiDescription = data.description || '';
@@ -199,6 +199,27 @@ const ReportPage = () => {
     } finally {
       setIsAnalyzing(false);
     }
+  };
+
+  const handleImageChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    // (opsional) validasi ukuran file
+    const FIVE_MB = 5 * 1024 * 1024;
+    if (file.size > FIVE_MB) {
+      setError('Ukuran file maksimal 5MB.');
+      return;
+    }
+
+    setImage(file);
+    const previewUrl = URL.createObjectURL(file);
+    setImagePreview(previewUrl);
+
+    const dims = await loadImageDimension(previewUrl);
+    setImageSize(dims);
+
+    await analyzePhoto(file);
   };
 
   const handleSubmit = async (e) => {
@@ -288,9 +309,9 @@ const ReportPage = () => {
                 </div>
               )}
 
-              {/* Judul & Tanggal */}
-              <div className="grid md:grid-cols-2 gap-6">
-                <div>
+              {/* Judul, Tanggal & Jam */}
+              <div className="grid md:grid-cols-4 gap-4">
+                <div className="md:col-span-2">
                   <label className="block text-sm font-bold mb-2" htmlFor="title">
                     Judul Laporan <span className="text-red-500">*</span>
                   </label>
@@ -315,6 +336,31 @@ const ReportPage = () => {
                     className="form-input w-full p-3 bg-slate-800/50 text-cyan-300 border border-slate-700 rounded-lg"
                   />
                 </div>
+                <div>
+                  <label className="block text-sm font-bold mb-2" htmlFor="eventTime">
+                    Jam Kejadian <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    id="eventTime"
+                    type="time"
+                    value={eventTime}
+                    onChange={(e) => setEventTime(e.target.value)}
+                    className="form-input w-full p-3 bg-slate-800/50 text-cyan-300 border border-slate-700 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Lokasi (dipilih lebih dulu agar ikut ter-generate di deskripsi AI) */}
+              <div>
+                <label className="block text-sm font-bold mb-2">
+                  Pilih Lokasi di Peta <span className="text-red-500">*</span>
+                </label>
+                <MapPicker onLocationChange={setLocation} />
+                {locationName && (
+                  <p className="text-cyan-300/90 text-xs mt-2">
+                    Daerah terdeteksi: <span className="font-semibold">{locationName}</span>
+                  </p>
+                )}
               </div>
 
               {/* Upload Foto */}
@@ -364,14 +410,6 @@ const ReportPage = () => {
                 )}
               </div>
 
-              {/* Lokasi */}
-              <div>
-                <label className="block text-sm font-bold mb-2">
-                  Pilih Lokasi di Peta <span className="text-red-500">*</span>
-                </label>
-                <MapPicker onLocationChange={setLocation} />
-              </div>
-
               {/* Hasil AI */}
               <div className="grid md:grid-cols-2 gap-6">
                 <div>
@@ -400,7 +438,19 @@ const ReportPage = () => {
                 </div>
 
                 <div>
-                  <label className="block text-sm font-bold mb-2">Deskripsi Otomatis (AI)</label>
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-sm font-bold">Deskripsi Otomatis (AI)</label>
+                    {image && (
+                      <button
+                        type="button"
+                        onClick={() => analyzePhoto(image)}
+                        disabled={isAnalyzing}
+                        className="text-xs px-2.5 py-1 rounded bg-cyan-600/80 hover:bg-cyan-500 text-white disabled:opacity-50 transition-colors"
+                      >
+                        {isAnalyzing ? 'Menganalisis...' : 'Generate Ulang'}
+                      </button>
+                    )}
+                  </div>
                   <textarea
                     placeholder="Deskripsi akan terisi otomatis..."
                     value={description}

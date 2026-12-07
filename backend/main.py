@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, File, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import httpx
 from google import genai
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -109,23 +110,72 @@ def _detect_objects(image_bytes: bytes) -> list[str]:
     return detected_objects
 
 
+def _reverse_geocode(latitude: float, longitude: float) -> str | None:
+    """Resolve coordinates into a concise Indonesian area name via Nominatim."""
+    try:
+        resp = httpx.get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={
+                "format": "jsonv2",
+                "lat": latitude,
+                "lon": longitude,
+                "zoom": 16,
+                "accept-language": "id",
+            },
+            headers={"User-Agent": "WarpPublicReportApp/2.0"},
+            timeout=4.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        addr = data.get("address") or {}
+        parts = [
+            addr.get("road") or addr.get("neighbourhood") or addr.get("suburb"),
+            addr.get("village") or addr.get("city_district") or addr.get("district"),
+            addr.get("city") or addr.get("town") or addr.get("county"),
+        ]
+        cleaned = [p for p in parts if p]
+        if cleaned:
+            return ", ".join(dict.fromkeys(cleaned))
+        return data.get("display_name")
+    except Exception as exc:
+        logger.warning("Reverse geocode failed for (%s, %s): %s", latitude, longitude, exc)
+        return None
+
+
 def _analyze_with_gemini(
-    image_bytes: bytes, mime_type: str, detected_labels: list[str]
+    image_bytes: bytes,
+    mime_type: str,
+    detected_labels: list[str],
+    location_name: str | None = None,
+    event_date: str | None = None,
+    event_time: str | None = None,
 ) -> DamageAnalysis:
     if genai_client is None:
         init_services()
     if genai_client is None:
         raise RuntimeError("Klien Gemini belum terinisialisasi (GEMINI_API_KEY belum diset).")
 
+    context_lines = []
+    if location_name:
+        context_lines.append(f"- Daerah/lokasi kejadian: {location_name}")
+    if event_date:
+        context_lines.append(f"- Tanggal kejadian: {event_date}")
+    if event_time:
+        context_lines.append(f"- Jam kejadian: pukul {event_time} WIB")
+    context_block = "\n".join(context_lines) if context_lines else "- Konteks lokasi/waktu tidak disertakan."
+
     encoded_image = base64.b64encode(image_bytes).decode("utf-8")
     prompt = (
         "Anda adalah AI yang membantu melaporkan kerusakan fasilitas umum.\n"
         f"Input hasil deteksi YOLO: {detected_labels}.\n"
+        f"Konteks kejadian:\n{context_block}\n"
         "Tugas:\n"
-        "1. Buat deskripsi singkat dan jelas mengenai kerusakan pada gambar dalam Bahasa Indonesia.\n"
-        "2. Akhiri deskripsi dengan kalimat persis berformat: "
+        "1. Buat deskripsi singkat, natural, dan jelas mengenai kerusakan pada gambar dalam Bahasa Indonesia.\n"
+        "2. Jika daerah/lokasi dan/atau jam kejadian tersedia pada konteks kejadian, "
+        "sebutkan secara alami di dalam kalimat deskripsi (misalnya: '...di sekitar [daerah] pada pukul [jam] WIB...').\n"
+        "3. Akhiri deskripsi dengan kalimat persis berformat: "
         '"Tingkat kerusakan: [Ringan/Sedang/Berat/Tidak ada kerusakan]".\n'
-        "3. Isi field damage_level sesuai pilihan yang sama."
+        "4. Isi field damage_level sesuai pilihan yang sama."
     )
 
     fallback_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-4-hydrogen"]))
@@ -161,7 +211,13 @@ def _analyze_with_gemini(
 
 
 @router.post("/api/analyze")
-async def analyze_image(image: UploadFile = File(...)):
+async def analyze_image(
+    image: UploadFile = File(...),
+    latitude: float | None = Form(None),
+    longitude: float | None = Form(None),
+    event_date: str | None = Form(None),
+    event_time: str | None = Form(None),
+):
     if not image:
         return JSONResponse(status_code=400, content={"error": "File gambar dibutuhkan."})
 
@@ -177,11 +233,24 @@ async def analyze_image(image: UploadFile = File(...)):
         detected_labels = _detect_objects(image_bytes)
         logger.info("YOLO detections: %s", detected_labels)
 
-        analysis = _analyze_with_gemini(image_bytes, mime_type, detected_labels)
+        location_name = None
+        if latitude is not None and longitude is not None:
+            location_name = _reverse_geocode(latitude, longitude)
+            logger.info("Resolved location: %s", location_name)
+
+        analysis = _analyze_with_gemini(
+            image_bytes,
+            mime_type,
+            detected_labels,
+            location_name=location_name,
+            event_date=event_date,
+            event_time=event_time,
+        )
         return {
             "detections": detected_labels,
             "description": analysis.description,
             "damage_level": analysis.damage_level,
+            "location_name": location_name,
         }
     except Exception as exc:
         logger.exception("Error on /api/analyze: %s", exc)

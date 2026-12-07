@@ -9,4 +9,5 @@ python-multipart
 pillow
 pydantic
 python-dotenv
+httpx
 google-genai>=3.5.0
