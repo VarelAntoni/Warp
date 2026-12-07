@@ -1,0 +1,194 @@
+import base64
+import io
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from google import genai
+from PIL import Image
+from pydantic import BaseModel, Field
+from ultralytics import YOLO
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("warp.backend")
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = Path(os.getenv("YOLO_MODEL_PATH", str(BASE_DIR / "lapor_cepat_model.pt")))
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+
+yolo_model: YOLO | None = None
+genai_client: genai.Client | None = None
+
+
+class DamageAnalysis(BaseModel):
+    description: str = Field(
+        description=(
+            "Deskripsi singkat mengenai kerusakan pada fasilitas umum dalam Bahasa Indonesia, "
+            "diakhiri kalimat: 'Tingkat kerusakan: [Ringan/Sedang/Berat/Tidak ada kerusakan]'."
+        )
+    )
+    damage_level: Literal["Ringan", "Sedang", "Berat", "Tidak ada kerusakan"] = Field(
+        description="Tingkat keparahan kerusakan pada gambar."
+    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global yolo_model, genai_client
+
+    if MODEL_PATH.exists():
+        try:
+            yolo_model = YOLO(str(MODEL_PATH))
+            logger.info("Loaded YOLO model from %s", MODEL_PATH)
+        except Exception as exc:
+            logger.exception("Failed to load YOLO model: %s", exc)
+    else:
+        logger.error("YOLO model file not found at %s", MODEL_PATH)
+
+    if os.getenv("GEMINI_API_KEY"):
+        try:
+            genai_client = genai.Client()
+            logger.info("Initialized Gemini client (model=%s)", GEMINI_MODEL)
+        except Exception as exc:
+            logger.exception("Failed to initialize Gemini client: %s", exc)
+    else:
+        logger.warning("GEMINI_API_KEY is not set; /api/analyze will fail until configured.")
+
+    yield
+
+
+app = FastAPI(
+    title="Warp AI Backend",
+    description="Unified FastAPI backend for YOLO damage detection and Gemini description generation.",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,https://warp1.up.railway.app",
+)
+allowed_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_origin_regex=os.getenv("ALLOWED_ORIGIN_REGEX", r"https://.*\.vercel\.app"),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/")
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "message": "Warp FastAPI server is healthy",
+        "yolo_loaded": yolo_model is not None,
+        "gemini_ready": genai_client is not None,
+    }
+
+
+def _detect_objects(image_bytes: bytes) -> list[str]:
+    if yolo_model is None:
+        raise RuntimeError("Model YOLO belum siap.")
+
+    img = Image.open(io.BytesIO(image_bytes))
+    results = yolo_model(img)
+    detected_objects: list[str] = []
+    for result in results:
+        for box in result.boxes:
+            class_id = int(box.cls[0])
+            label_name = result.names[class_id]
+            detected_objects.append(label_name)
+    return detected_objects
+
+
+def _analyze_with_gemini(
+    image_bytes: bytes, mime_type: str, detected_labels: list[str]
+) -> DamageAnalysis:
+    if genai_client is None:
+        raise RuntimeError("Klien Gemini belum terinisialisasi (GEMINI_API_KEY belum diset).")
+
+    encoded_image = base64.b64encode(image_bytes).decode("utf-8")
+    prompt = (
+        "Anda adalah AI yang membantu melaporkan kerusakan fasilitas umum.\n"
+        f"Input hasil deteksi YOLO: {detected_labels}.\n"
+        "Tugas:\n"
+        "1. Buat deskripsi singkat dan jelas mengenai kerusakan pada gambar dalam Bahasa Indonesia.\n"
+        "2. Akhiri deskripsi dengan kalimat persis berformat: "
+        '"Tingkat kerusakan: [Ringan/Sedang/Berat/Tidak ada kerusakan]".\n'
+        "3. Isi field damage_level sesuai pilihan yang sama."
+    )
+
+    fallback_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-3.5-flash-lite"]))
+    last_exc: Exception | None = None
+    interaction = None
+
+    for model_name in fallback_models:
+        try:
+            interaction = genai_client.interactions.create(
+                model=model_name,
+                input=[
+                    {"type": "image", "data": encoded_image, "mime_type": mime_type},
+                    {"type": "text", "text": prompt},
+                ],
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": DamageAnalysis.model_json_schema(),
+                },
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Gemini model %s failed (%s), trying next fallback...", model_name, exc)
+
+    if interaction is None:
+        raise last_exc or RuntimeError("Semua model Gemini gagal merespons.")
+
+    if not interaction.output_text:
+        raise RuntimeError("Gemini tidak mengembalikan output teks.")
+
+    return DamageAnalysis.model_validate_json(interaction.output_text)
+
+
+@app.post("/api/analyze")
+async def analyze_image(image: UploadFile = File(...)):
+    if not image:
+        return JSONResponse(status_code=400, content={"error": "File gambar dibutuhkan."})
+
+    image_bytes = await image.read()
+    if not image_bytes:
+        return JSONResponse(status_code=400, content={"error": "File gambar kosong."})
+
+    mime_type = image.content_type or "image/jpeg"
+    if not mime_type.startswith("image/"):
+        return JSONResponse(status_code=400, content={"error": "File harus berupa gambar."})
+
+    try:
+        detected_labels = _detect_objects(image_bytes)
+        logger.info("YOLO detections: %s", detected_labels)
+
+        analysis = _analyze_with_gemini(image_bytes, mime_type, detected_labels)
+        return {
+            "detections": detected_labels,
+            "description": analysis.description,
+            "damage_level": analysis.damage_level,
+        }
+    except Exception as exc:
+        logger.exception("Error on /api/analyze: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Gagal menganalisis gambar: {exc}"},
+        )
