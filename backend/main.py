@@ -22,7 +22,7 @@ logger = logging.getLogger("warp.backend")
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = Path(os.getenv("YOLO_MODEL_PATH", str(BASE_DIR / "lapor_cepat_model.pt")))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 raw_origins = os.getenv(
     "ALLOWED_ORIGINS",
@@ -128,7 +128,7 @@ def _analyze_with_gemini(
         "3. Isi field damage_level sesuai pilihan yang sama."
     )
 
-    fallback_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-3.5-flash-lite"]))
+    fallback_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-4-hydrogen"]))
     last_exc: Exception | None = None
     interaction = None
 
