@@ -4,6 +4,7 @@ torchvision
 ultralytics
 fastapi
 uvicorn[standard]
+gradio
 python-multipart
 pillow
 pydantic
